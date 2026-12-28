@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>EduTools AirPlay Connector</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --card: #1e293b;
+    --card-2: #263349;
+    --border: #334155;
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-2: #0284c7;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    padding: 20px;
+  }
+  .app {
+    width: 100%;
+    max-width: 520px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .title {
+    font-size: 1.25rem;
+    font-weight: 700;
+    margin: 0;
+  }
+  .subtitle {
+    font-size: 0.8rem;
+    color: var(--muted);
+    margin: 2px 0 0;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    background: var(--card);
+    border: 1px solid var(--border);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .pill.streaming .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .pill.connecting .dot, .pill.pin_required .dot { background: var(--amber); }
+  .pill.error .dot { background: var(--red); }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .mode-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .mode-btn {
+    background: var(--card-2);
+    border: 2px solid transparent;
+    border-radius: 10px;
+    padding: 12px;
+    text-align: left;
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .mode-btn:hover { background: #2d3c56; }
+  .mode-btn.active {
+    border-color: var(--accent);
+    background: rgba(56, 189, 248, 0.12);
+  }
+  .mode-btn .m-title { font-weight: 600; font-size: 0.92rem; display: block; }
+  .mode-btn .m-desc { font-size: 0.76rem; color: var(--muted); display: block; margin-top: 3px; }
+
+  .device-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 240px;
+    overflow-y: auto;
+  }
+  .device-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--card-2);
+    border: 2px solid transparent;
+    cursor: pointer;
+  }
+  .device-item:hover { background: #2d3c56; }
+  .device-item.selected {
+    border-color: var(--accent);
+    background: rgba(56, 189, 248, 0.12);
+  }
+  .dev-name { font-weight: 600; font-size: 0.94rem; }
+  .dev-meta { font-size: 0.76rem; color: var(--muted); margin-top: 2px; }
+  .badges { display: flex; gap: 6px; flex-wrap: wrap; }
+  .badge {
+    font-size: 0.7rem;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: rgba(56, 189, 248, 0.15);
+    color: var(--accent);
+  }
+  .badge.warn { background: rgba(245, 158, 11, 0.15); color: var(--amber); }
+  .badge.ok { background: rgba(34, 197, 94, 0.15); color: var(--green); }
+
+  .row { display: flex; gap: 8px; }
+  input {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 8px 10px;
+    font-size: 0.88rem;
+    width: 100%;
+  }
+  input:focus { outline: none; border-color: var(--accent); }
+
+  .btn {
+    border: none;
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-size: 0.92rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.15s, background 0.15s;
+  }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary {
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    color: #082f49;
+    width: 100%;
+    padding: 13px;
+    font-size: 1rem;
+  }
+  .btn-danger {
+    background: var(--red);
+    color: white;
+    width: 100%;
+    padding: 13px;
+    font-size: 1rem;
+  }
+  .btn-ghost {
+    background: var(--card-2);
+    color: var(--text);
+    padding: 6px 10px;
+    font-size: 0.8rem;
+  }
+  .alert {
+    padding: 10px 12px;
+    border-radius: 10px;
+    font-size: 0.84rem;
+    background: rgba(239, 68, 68, 0.15);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    color: #fecaca;
+    display: none;
+  }
+  .pin-box {
+    display: none;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border-radius: 10px;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.4);
+  }
+  .vdd-note {
+    font-size: 0.78rem;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+  }
+</style>
+</head>
+<body>
+  <div class="app">
+    <div class="header">
+      <div>
+        <h1 class="title">EduTools AirPlay Connector</h1>
+        <p class="subtitle">Kabellose Beamer-Verbindung (AirPlay 2)</p>
+      </div>
+      <div id="statusPill" class="pill idle">
+        <span class="dot"></span>
+        <span id="statusText">Bereit</span>
+      </div>
+    </div>
+
+    <div id="errorBox" class="alert"></div>
+
+    <div class="card">
+      <div class="section-head">
+        <span>Anzeigemodus</span>
+        <span id="vddBadge" class="badge ok">Virtueller Monitor bereit</span>
+      </div>
+      <div class="mode-grid">
+        <button id="modeExtend" class="mode-btn active" type="button">
+          <span class="m-title">Erweitern</span>
+          <span class="m-desc">Virtueller 2. Bildschirm für Beamer-Bühne</span>
+        </button>
+        <button id="modeDuplicate" class="mode-btn" type="button">
+          <span class="m-title">Duplizieren</span>
+          <span class="m-desc">Hauptbildschirm direkt spiegeln</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <span>AirPlay-Geräte &amp; Räume</span>
+        <button id="refreshBtn" class="btn btn-ghost" type="button">Aktualisieren</button>
+      </div>
+      <div id="deviceList" class="device-list">
+        <div class="dev-meta">Suche nach AirPlay-Geräten…</div>
+      </div>
+
+      <details>
+        <summary style="cursor:pointer;font-size:0.82rem;color:var(--muted);">Manuelle IP / Raumprofil speichern</summary>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+          <input id="manualName" placeholder="Raumname (z. B. Raum 204 Beamer)" />
+          <div class="row">
+            <input id="manualIp" placeholder="IP-Adresse (z. B. 192.168.10.50)" />
+            <input id="manualPort" placeholder="Port" value="7000" style="max-width:90px;" />
+          </div>
+          <div class="row">
+            <button id="saveRoomBtn" class="btn btn-ghost" type="button" style="flex:1;">Als Raum speichern</button>
+            <button id="useManualBtn" class="btn btn-ghost" type="button" style="flex:1;">Direkt verwenden</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <div id="pinBox" class="pin-box">
+      <div style="font-weight:600;font-size:0.9rem;">PIN-Code am Beamer/Apple TV eingeben:</div>
+      <div class="row">
+        <input id="pinInput" maxlength="8" placeholder="4-stelliger Code" />
+        <button id="pinSubmitBtn" class="btn btn-primary" type="button" style="width:auto;padding:8px 16px;">Bestätigen</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <button id="actionBtn" class="btn btn-primary" type="button">Verbinden</button>
+      <div class="vdd-note">
+        <span id="activeInfo">Kein Gerät verbunden</span>
+        <span>127.0.0.1:47823</span>
+      </div>
+    </div>
+  </div>
+
+<script>
+  let currentMode = "extend";
+  let selectedDevice = null;
+  let currentState = "idle";
+  let devices = [];
+
+  const el = (id) => document.getElementById(id);
+
+  function setError(msg) {
+    const box = el("errorBox");
+    if (!msg) {
+      box.style.display = "none";
+      box.textContent = "";
+    } else {
+      box.style.display = "block";
+      box.textContent = msg;
+    }
+  }
+
+  function updateModeButtons() {
+    el("modeExtend").classList.toggle("active", currentMode === "extend");
+    el("modeDuplicate").classList.toggle("active", currentMode === "duplicate");
+  }
+
+  el("modeExtend").onclick = () => { currentMode = "extend"; updateModeButtons(); };
+  el("modeDuplicate").onclick = () => { currentMode = "duplicate"; updateModeButtons(); };
+
+  function renderDevices() {
+    const list = el("deviceList");
+    if (!devices.length) {
+      list.innerHTML = '<div class="dev-meta">Keine AirPlay-Geräte gefunden. Prüfe WLAN oder gib eine IP ein.</div>';
+      return;
+    }
+    list.innerHTML = "";
+    for (const d of devices) {
+      const div = document.createElement("div");
+      const isSel = selectedDevice && selectedDevice.id === d.id;
+      div.className = "device-item" + (isSel ? " selected" : "");
+      div.onclick = () => { selectedDevice = d; renderDevices(); };
+      const ap2 = d.airplay2
+        ? '<span class="badge ok">AirPlay 2</span>'
+        : '<span class="badge warn">AirPlay 1</span>';
+      const pin = d.requiresPin ? '<span class="badge warn">PIN</span>' : '';
+      div.innerHTML = `
+        <div>
+          <div class="dev-name">${escapeHtml(d.name)}</div>
+          <div class="dev-meta">${escapeHtml(d.ip)}:${d.port}${d.model ? " · " + escapeHtml(d.model) : ""}</div>
+        </div>
+        <div class="badges">${ap2}${pin}</div>
+      `;
+      list.appendChild(div);
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s || "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  }
+
+  async function refreshDevices() {
+    el("refreshBtn").disabled = true;
+    try {
+      const res = await fetch("/devices?refresh=1");
+      const data = await res.json();
+      if (data.ok) {
+        devices = data.devices || [];
+        if (!selectedDevice && devices.length === 1) {
+          selectedDevice = devices[0];
+        }
+        renderDevices();
+      }
+    } catch (e) {
+      setError("Gerätesuche fehlgeschlagen: " + e.message);
+    } finally {
+      el("refreshBtn").disabled = false;
+    }
+  }
+
+  async function refreshStatus() {
+    try {
+      const res = await fetch("/status");
+      const s = await res.json();
+      currentState = s.state || "idle";
+      const pill = el("statusPill");
+      pill.className = "pill " + currentState;
+      const labels = {
+        idle: "Bereit",
+        connecting: "Verbindet…",
+        pin_required: "PIN erforderlich",
+        streaming: "Aktiv",
+        error: "Fehler"
+      };
+      el("statusText").textContent = labels[currentState] || currentState;
+
+      const vddBadge = el("vddBadge");
+      if (s.virtualDisplaySupported) {
+        vddBadge.textContent = s.virtualDisplayActive ? "Virtueller Monitor aktiv" : "Virtueller Monitor bereit";
+        vddBadge.className = "badge ok";
+      } else {
+        vddBadge.textContent = "Parsec VDD nicht installiert";
+        vddBadge.className = "badge warn";
+      }
+
+      el("pinBox").style.display = currentState === "pin_required" ? "flex" : "none";
+
+      const btn = el("actionBtn");
+      if (currentState === "streaming" || currentState === "connecting" || currentState === "pin_required") {
+        btn.textContent = "Trennen";
+        btn.className = "btn btn-danger";
+      } else {
+        btn.textContent = "Verbinden";
+        btn.className = "btn btn-primary";
+      }
+
+      if (s.activeDevice) {
+        el("activeInfo").textContent = `${s.activeDevice.name} (${s.activeDevice.ip}:${s.activeDevice.port}) · ${s.mode === "extend" ? "Erweitern" : "Duplizieren"}`;
+      } else {
+        el("activeInfo").textContent = "Kein Gerät verbunden";
+      }
+      if (s.error && currentState === "error") {
+        setError(s.error);
+      }
+    } catch (_) {}
+  }
+
+  el("actionBtn").onclick = async () => {
+    setError(null);
+    if (currentState === "streaming" || currentState === "connecting" || currentState === "pin_required") {
+      el("actionBtn").disabled = true;
+      try {
+        await fetch("/disconnect", { method: "POST" });
+        await refreshStatus();
+      } finally {
+        el("actionBtn").disabled = false;
+      }
+      return;
+    }
+
+    if (!selectedDevice) {
+      setError("Bitte zuerst ein AirPlay-Gerät auswählen oder eine IP eingeben.");
+      return;
+    }
+    el("actionBtn").disabled = true;
+    try {
+      const res = await fetch("/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          deviceId: selectedDevice.id,
+          ip: selectedDevice.ip,
+          port: selectedDevice.port,
+          name: selectedDevice.name,
+          mode: currentMode,
+          width: 1920,
+          height: 1080,
+          fps: 30
+        })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setError(data.reason || "Verbindung fehlgeschlagen.");
+      }
+      await refreshStatus();
+    } catch (e) {
+      setError("Verbindungsfehler: " + e.message);
+    } finally {
+      el("actionBtn").disabled = false;
+    }
+  };
+
+  el("pinSubmitBtn").onclick = async () => {
+    const pin = el("pinInput").value.trim();
+    if (!pin) return;
+    el("pinSubmitBtn").disabled = true;
+    try {
+      const res = await fetch("/pair-pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setError(data.reason || "PIN-Verifizierung fehlgeschlagen.");
+      } else {
+        el("pinInput").value = "";
+        setError(null);
+      }
+      await refreshStatus();
+    } finally {
+      el("pinSubmitBtn").disabled = false;
+    }
+  };
+
+  el("saveRoomBtn").onclick = async () => {
+    const name = el("manualName").value.trim() || el("manualIp").value.trim();
+    const ip = el("manualIp").value.trim();
+    const port = parseInt(el("manualPort").value, 10) || 7000;
+    if (!ip) { setError("Bitte eine IP-Adresse angeben."); return; }
+    setError(null);
+    await fetch("/rooms", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, ip, port })
+    });
+    await refreshDevices();
+  };
+
+  el("useManualBtn").onclick = () => {
+    const ip = el("manualIp").value.trim();
+    const port = parseInt(el("manualPort").value, 10) || 7000;
+    const name = el("manualName").value.trim() || ip;
+    if (!ip) { setError("Bitte eine IP-Adresse angeben."); return; }
+    setError(null);
+    selectedDevice = { id: `manual:${ip}:${port}`, name, ip, port, airplay2: true, requiresPin: false };
+    if (!devices.some(d => d.id === selectedDevice.id)) {
+      devices.unshift(selectedDevice);
+    }
+    renderDevices();
+  };
+
+  el("refreshBtn").onclick = refreshDevices;
+
+  refreshStatus();
+  refreshDevices();
+  setInterval(refreshStatus, 2000);
+</script>
+</body>
+</html>
