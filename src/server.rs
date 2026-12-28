@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, oneshot};
 
 use crate::config::AppConfig;
+use crate::fullscreen::{self, FullscreenOutcome};
 use crate::vdd::{self, DisplayRect, VddDriverStatus, VddSession};
 
 pub const DEFAULT_PORT: u16 = 47823;
@@ -114,6 +115,11 @@ pub struct SaveRoomRequest {
     pub name: String,
     pub ip: String,
     pub port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct FullscreenRequest {
+    pub title: Option<String>,
 }
 
 struct ActiveStream {
@@ -245,6 +251,7 @@ pub async fn run_server(port: u16, state: Arc<AppState>) -> Result<(), Error> {
         .route("/connect", post(post_connect))
         .route("/pair-pin", post(post_pair_pin))
         .route("/disconnect", post(post_disconnect))
+        .route("/fullscreen-beamer", post(post_fullscreen_beamer))
         .route("/shutdown", post(post_shutdown))
         .route("/rooms", post(post_rooms))
         .layer(middleware::from_fn(cors_pna_middleware))
@@ -661,6 +668,32 @@ async fn post_disconnect(State(state): State<Arc<AppState>>) -> Json<serde_json:
         "state": snap.state,
         "virtualDisplayActive": snap.virtual_display_active
     }))
+}
+
+async fn post_fullscreen_beamer(
+    req: Option<Json<FullscreenRequest>>,
+) -> Json<serde_json::Value> {
+    let title = req.and_then(|Json(r)| r.title);
+    let outcome = tokio::task::spawn_blocking(move || {
+        fullscreen::trigger_beamer_fullscreen(title.as_deref())
+    })
+    .await
+    .unwrap_or(FullscreenOutcome::NotFound);
+
+    match outcome {
+        FullscreenOutcome::AlreadyFullscreen => Json(serde_json::json!({
+            "ok": true,
+            "alreadyFullscreen": true
+        })),
+        FullscreenOutcome::Triggered => Json(serde_json::json!({
+            "ok": true,
+            "fullscreenTriggered": true
+        })),
+        FullscreenOutcome::NotFound => Json(serde_json::json!({
+            "ok": false,
+            "reason": "Beamer-Fenster nicht gefunden"
+        })),
+    }
 }
 
 async fn post_shutdown(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
