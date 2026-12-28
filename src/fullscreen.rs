@@ -1,16 +1,32 @@
+use std::ffi::c_void;
+use std::sync::Once;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_F11,
 };
+use windows::Win32::UI::Shell::{ITaskbarList2, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows,
+    GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow,
+    IsWindowVisible, MSG, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT,
 };
 use windows::core::BOOL;
 
@@ -19,6 +35,13 @@ pub enum FullscreenOutcome {
     AlreadyFullscreen,
     Triggered,
     NotFound,
+}
+
+static PROTECTED_HWND: AtomicIsize = AtomicIsize::new(0);
+static GUARD_INIT: Once = Once::new();
+
+pub fn clear_protected_beamer() {
+    PROTECTED_HWND.store(0, Ordering::Relaxed);
 }
 
 struct SearchCtx {
@@ -53,27 +76,229 @@ pub fn trigger_beamer_fullscreen(title_hint: Option<&str>) -> FullscreenOutcome 
         return FullscreenOutcome::NotFound;
     };
 
-    if is_window_fullscreen(hwnd) {
-        return FullscreenOutcome::AlreadyFullscreen;
+    let already = is_window_fullscreen(hwnd);
+
+    if !already {
+        unsafe {
+            let prev_fg = GetForegroundWindow();
+            force_foreground(hwnd);
+            thread::sleep(Duration::from_millis(60));
+
+            send_f11();
+
+            thread::sleep(Duration::from_millis(120));
+            if !prev_fg.0.is_null() && prev_fg != hwnd && IsWindow(Some(prev_fg)).as_bool() {
+                force_foreground(prev_fg);
+            }
+        }
     }
 
+    // Apply Aero-Peek protection, Taskbar stealth (without breaking F11 over taskbar),
+    // and Win+D / minimize protection idempotently.
+    apply_beamer_stealth(hwnd);
+
+    if already {
+        FullscreenOutcome::AlreadyFullscreen
+    } else {
+        FullscreenOutcome::Triggered
+    }
+}
+
+fn apply_beamer_stealth(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+
+    // 1. Aero-Peek protection: never fade/hide the Beamer window on taskbar thumbnail hover
+    //    or "Show Desktop" peek.
     unsafe {
-        let prev_fg = GetForegroundWindow();
+        let one: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_EXCLUDED_FROM_PEEK,
+            &one as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_DISALLOW_PEEK,
+            &one as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        );
+    }
+
+    // 2. Remove from Windows taskbar & Alt+Tab preview via ITaskbarList2, while explicitly
+    //    marking it fullscreen so Windows keeps the taskbar behind the Beamer window.
+    apply_taskbar_stealth(hwnd);
+
+    // 3. Protect against Win+D ("Show Desktop") and accidental minimization.
+    PROTECTED_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    start_desktop_guard();
+}
+
+fn apply_taskbar_stealth(hwnd: HWND) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(tb) = CoCreateInstance::<_, ITaskbarList2>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        {
+            if tb.HrInit().is_ok() {
+                let _ = tb.DeleteTab(hwnd);
+                let _ = tb.MarkFullscreenWindow(hwnd, true);
+            }
+        }
+    }
+}
+
+fn start_desktop_guard() {
+    GUARD_INIT.call_once(|| {
+        let _ = thread::Builder::new()
+            .name(String::from("beamer-desktop-guard"))
+            .spawn(|| unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let _hook_min = SetWinEventHook(
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    None,
+                    Some(win_event_min_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                let _hook_fg = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(win_event_fg_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            });
+    });
+}
+
+unsafe extern "system" fn win_event_min_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    let raw = PROTECTED_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let target = HWND(raw as *mut c_void);
+    if !unsafe { IsWindow(Some(target)) }.as_bool() {
+        PROTECTED_HWND.store(0, Ordering::Relaxed);
+        return;
+    }
+    if hwnd == target || unsafe { IsIconic(target) }.as_bool() {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            keep_beamer_visible_no_activate(raw);
+        });
+    }
+}
+
+unsafe extern "system" fn win_event_fg_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    let raw = PROTECTED_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let target = HWND(raw as *mut c_void);
+    if !unsafe { IsWindow(Some(target)) }.as_bool() {
+        PROTECTED_HWND.store(0, Ordering::Relaxed);
+        return;
+    }
+    let mut cls_buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
+    if len <= 0 {
+        return;
+    }
+    let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+    if cls == "Progman" || cls == "WorkerW" {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(35));
+            keep_beamer_visible_no_activate(raw);
+        });
+    }
+}
+
+fn keep_beamer_visible_no_activate(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(raw_hwnd as *mut c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            PROTECTED_HWND.store(0, Ordering::Relaxed);
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let prev_fg = GetForegroundWindow();
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if !prev_fg.0.is_null() && prev_fg != hwnd && IsWindow(Some(prev_fg)).as_bool() {
+                let _ = SetForegroundWindow(prev_fg);
+            }
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+        apply_taskbar_stealth(hwnd);
+    }
+}
+
+unsafe fn force_foreground(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        let cur_thread = GetCurrentThreadId();
+        let fg_thread = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let target_thread = GetWindowThreadProcessId(hwnd, None);
+
+        if fg_thread != 0 && fg_thread != cur_thread {
+            let _ = AttachThreadInput(cur_thread, fg_thread, true);
+        }
+        if target_thread != 0 && target_thread != cur_thread {
+            let _ = AttachThreadInput(cur_thread, target_thread, true);
+        }
+
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd);
-        thread::sleep(Duration::from_millis(60));
 
-        send_f11();
-
-        thread::sleep(Duration::from_millis(120));
-        if !prev_fg.0.is_null() && prev_fg != hwnd {
-            let _ = SetForegroundWindow(prev_fg);
+        if target_thread != 0 && target_thread != cur_thread {
+            let _ = AttachThreadInput(cur_thread, target_thread, false);
+        }
+        if fg_thread != 0 && fg_thread != cur_thread {
+            let _ = AttachThreadInput(cur_thread, fg_thread, false);
         }
     }
-
-    FullscreenOutcome::Triggered
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {

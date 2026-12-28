@@ -213,6 +213,7 @@ impl AppState {
     }
 
     pub async fn disconnect_active(&self) -> StatusResponse {
+        fullscreen::clear_protected_beamer();
         let taken = {
             let mut guard = self.inner.lock().await;
             guard.pending_pin = None;
@@ -683,11 +684,13 @@ async fn post_fullscreen_beamer(
     match outcome {
         FullscreenOutcome::AlreadyFullscreen => Json(serde_json::json!({
             "ok": true,
-            "alreadyFullscreen": true
+            "alreadyFullscreen": true,
+            "stealthApplied": true
         })),
         FullscreenOutcome::Triggered => Json(serde_json::json!({
             "ok": true,
-            "fullscreenTriggered": true
+            "fullscreenTriggered": true,
+            "stealthApplied": true
         })),
         FullscreenOutcome::NotFound => Json(serde_json::json!({
             "ok": false,

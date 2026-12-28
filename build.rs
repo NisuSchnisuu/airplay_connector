@@ -10,8 +10,8 @@ fn main() {
             "FileDescription",
             "Kabellose AirPlay-2-Verbindung für EduTools & Windows",
         );
-        res.set("FileVersion", "1.0.1.0");
-        res.set("ProductVersion", "1.0.1.0");
+        res.set("FileVersion", "1.0.2.0");
+        res.set("ProductVersion", "1.0.2.0");
         res.set("OriginalFilename", "airplay-connector.exe");
         res.set("InternalName", "airplay-connector");
         res.compile().expect("failed to compile Windows resource");
