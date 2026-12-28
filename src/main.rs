@@ -3,9 +3,12 @@
 mod config;
 mod fullscreen;
 mod monitors;
+mod office;
+mod regie;
 mod server;
 mod test_receiver;
 mod tray;
+mod updater;
 mod vdd;
 
 use std::collections::HashMap;
@@ -282,6 +285,7 @@ async fn cmd_serve(port: u16, minimized: bool) -> Result<(), Error> {
 
     let res = server::run_server(port, Arc::clone(&state)).await;
     let _ = state.disconnect_active().await;
+    regie::shutdown_cleanup();
     tray_task.abort();
     sig_task.abort();
     tray_handle.shutdown();

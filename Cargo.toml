@@ -1,9 +1,9 @@
 [package]
 name = "airplay-connector"
-version = "1.0.2"
+version = "2.0.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Windows AirPlay 2 screen mirroring CLI, local helper server, and virtual 2nd display controller"
+description = "EduTools Windows-Assistent: Beamer-Steuerung, AirPlay 2 mit virtuellem 2. Monitor, und PowerPoint/Dokument-Helfer"
 
 [[bin]]
 name = "airplay-connector"
@@ -13,6 +13,7 @@ path = "src/main.rs"
 rustplay-core = { git = "https://github.com/alvarilloo/rustplay", rev = "fc01f62a116c7b7ce3c9279d02ddeded2192e408" }
 rustplay-tx = { git = "https://github.com/alvarilloo/rustplay", rev = "fc01f62a116c7b7ce3c9279d02ddeded2192e408" }
 axum = "0.8"
+base64 = "0.22"
 bytes = "1.12"
 chacha20poly1305 = "0.11"
 clap = { version = "4.6", features = ["derive"] }
@@ -20,6 +21,7 @@ plist = "1.10"
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 tracing = "0.1"
@@ -30,11 +32,14 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",

@@ -11,16 +11,54 @@ pub struct SavedRoom {
     pub port: u16,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModulesConfig {
+    #[serde(default = "default_true")]
+    pub beamer_regie: bool,
+    #[serde(default = "default_true")]
+    pub airplay: bool,
+    #[serde(default = "default_true")]
+    pub office_helper: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ModulesConfig {
+    fn default() -> Self {
+        Self {
+            beamer_regie: true,
+            airplay: true,
+            office_helper: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
     #[serde(default)]
     pub rooms: Vec<SavedRoom>,
     #[serde(default)]
     pub last_mode: Option<String>,
+    #[serde(default)]
+    pub modules: ModulesConfig,
 }
 
 impl AppConfig {
+    pub fn data_dir() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("EduToolsAssistent")
+    }
+
     pub fn path() -> PathBuf {
+        Self::data_dir().join("config.json")
+    }
+
+    fn legacy_path() -> PathBuf {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
@@ -29,10 +67,19 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let path = Self::path();
-        match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Self::default(),
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(cfg) = serde_json::from_str(&text) {
+                return cfg;
+            }
         }
+        // Seamless one-way read migration from v1.x path
+        if let Ok(text) = fs::read_to_string(Self::legacy_path()) {
+            if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
+                cfg.save();
+                return cfg;
+            }
+        }
+        Self::default()
     }
 
     pub fn save(&self) {

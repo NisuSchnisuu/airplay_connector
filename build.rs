@@ -5,15 +5,15 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
-        res.set("ProductName", "EduTools AirPlay Connector");
+        res.set("ProductName", "EduTools Windows-Assistent");
         res.set(
             "FileDescription",
-            "Kabellose AirPlay-2-Verbindung für EduTools & Windows",
+            "EduTools Windows-Assistent (Beamer-Steuerung, AirPlay 2 & Office-Helfer)",
         );
-        res.set("FileVersion", "1.0.2.0");
-        res.set("ProductVersion", "1.0.2.0");
+        res.set("FileVersion", "2.0.0.0");
+        res.set("ProductVersion", "2.0.0.0");
         res.set("OriginalFilename", "airplay-connector.exe");
-        res.set("InternalName", "airplay-connector");
+        res.set("InternalName", "edutools-assistant");
         res.compile().expect("failed to compile Windows resource");
     }
 }

@@ -22,18 +22,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{ITaskbarList2, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows,
-    GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow,
-    IsWindowVisible, MSG, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT,
+    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
+    IsIconic, IsWindow, IsWindowVisible, MSG, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WS_CAPTION, WS_THICKFRAME,
 };
 use windows::core::BOOL;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const SCAN_F11: u16 = 0x57;
+
+#[derive(Debug, Clone)]
 pub enum FullscreenOutcome {
-    AlreadyFullscreen,
-    Triggered,
+    AlreadyFullscreen { matched_title: String },
+    Triggered { matched_title: String, verified: bool },
     NotFound,
 }
 
@@ -46,10 +48,10 @@ pub fn clear_protected_beamer() {
 
 struct SearchCtx {
     needles: Vec<String>,
-    found: Option<HWND>,
+    found: Option<(HWND, String)>,
 }
 
-pub fn trigger_beamer_fullscreen(title_hint: Option<&str>) -> FullscreenOutcome {
+pub fn find_beamer_window(title_hint: Option<&str>) -> Option<(HWND, String)> {
     let mut needles = Vec::new();
     if let Some(hint) = title_hint {
         let trimmed = hint.trim();
@@ -57,6 +59,7 @@ pub fn trigger_beamer_fullscreen(title_hint: Option<&str>) -> FullscreenOutcome 
             needles.push(trimmed.to_lowercase());
         }
     }
+    needles.push(String::from("beamer-b"));
     needles.push(String::from("beamer-bühne"));
     needles.push(String::from("beamer-buehne"));
 
@@ -64,47 +67,101 @@ pub fn trigger_beamer_fullscreen(title_hint: Option<&str>) -> FullscreenOutcome 
         needles,
         found: None,
     };
-
     unsafe {
         let _ = EnumWindows(
-            Some(enum_windows_proc),
+            Some(enum_beamer_proc),
             LPARAM(&mut ctx as *mut SearchCtx as isize),
         );
     }
+    ctx.found
+}
 
-    let Some(hwnd) = ctx.found else {
+pub fn find_regie_window() -> Option<HWND> {
+    let mut found: Option<HWND> = None;
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_regie_proc),
+            LPARAM(&mut found as *mut Option<HWND> as isize),
+        );
+    }
+    found
+}
+
+pub fn trigger_beamer_fullscreen(title_hint: Option<&str>) -> FullscreenOutcome {
+    let prev_fg = unsafe { GetForegroundWindow() };
+
+    // Retry up to 15 x 200ms (3s) so document.title has time to settle after window.open().
+    let mut found = None;
+    for _ in 0..15 {
+        if let Some(hit) = find_beamer_window(title_hint) {
+            found = Some(hit);
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    let Some((hwnd, matched_title)) = found else {
         return FullscreenOutcome::NotFound;
     };
 
-    let already = is_window_fullscreen(hwnd);
-
-    if !already {
-        unsafe {
-            let prev_fg = GetForegroundWindow();
-            force_foreground(hwnd);
-            thread::sleep(Duration::from_millis(60));
-
-            send_f11();
-
-            thread::sleep(Duration::from_millis(120));
-            if !prev_fg.0.is_null() && prev_fg != hwnd && IsWindow(Some(prev_fg)).as_bool() {
-                force_foreground(prev_fg);
-            }
-        }
-    }
-
-    // Apply Aero-Peek protection, Taskbar stealth (without breaking F11 over taskbar),
-    // and Win+D / minimize protection idempotently.
-    apply_beamer_stealth(hwnd);
+    // Critical check: a popup sized to full monitor bounds WITH WS_CAPTION / WS_THICKFRAME
+    // is NOT true F11 fullscreen!
+    let already = !has_window_caption(hwnd) && is_window_monitor_sized(hwnd);
 
     if already {
-        FullscreenOutcome::AlreadyFullscreen
-    } else {
-        FullscreenOutcome::Triggered
+        apply_beamer_stealth(hwnd);
+        restore_regie_focus(prev_fg, hwnd);
+        return FullscreenOutcome::AlreadyFullscreen { matched_title };
+    }
+
+    unsafe {
+        force_foreground(hwnd);
+        thread::sleep(Duration::from_millis(180));
+        send_f11();
+        thread::sleep(Duration::from_millis(350));
+    }
+
+    apply_beamer_stealth(hwnd);
+    let verified = !has_window_caption(hwnd);
+    restore_regie_focus(prev_fg, hwnd);
+
+    FullscreenOutcome::Triggered {
+        matched_title,
+        verified,
     }
 }
 
-fn apply_beamer_stealth(hwnd: HWND) {
+pub fn trigger_beamer_stealth(title_hint: Option<&str>) -> bool {
+    for _ in 0..10 {
+        if let Some((hwnd, _)) = find_beamer_window(title_hint) {
+            apply_beamer_stealth(hwnd);
+            return true;
+        }
+        thread::sleep(Duration::from_millis(180));
+    }
+    false
+}
+
+pub fn focus_regie_window() -> bool {
+    if let Some(hwnd) = find_regie_window() {
+        unsafe { force_foreground(hwnd) };
+        true
+    } else {
+        false
+    }
+}
+
+fn restore_regie_focus(prev_fg: HWND, beamer_hwnd: HWND) {
+    unsafe {
+        if !prev_fg.0.is_null() && prev_fg != beamer_hwnd && IsWindow(Some(prev_fg)).as_bool() {
+            force_foreground(prev_fg);
+        } else if let Some(regie) = find_regie_window() {
+            force_foreground(regie);
+        }
+    }
+}
+
+pub fn apply_beamer_stealth(hwnd: HWND) {
     if hwnd.0.is_null() {
         return;
     }
@@ -266,7 +323,7 @@ fn keep_beamer_visible_no_activate(raw_hwnd: isize) {
     }
 }
 
-unsafe fn force_foreground(hwnd: HWND) {
+pub unsafe fn force_foreground(hwnd: HWND) {
     if hwnd.0.is_null() {
         return;
     }
@@ -301,29 +358,61 @@ unsafe fn force_foreground(hwnd: HWND) {
     }
 }
 
-unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+unsafe extern "system" fn enum_beamer_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = unsafe { &mut *(lparam.0 as *mut SearchCtx) };
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         return BOOL(1);
     }
-    let len = unsafe { GetWindowTextLengthW(hwnd) };
-    if len <= 0 {
+    let Some(raw_title) = get_window_title(hwnd) else {
         return BOOL(1);
-    }
-    let mut buf = vec![0u16; (len as usize) + 1];
-    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
-    if copied <= 0 {
-        return BOOL(1);
-    }
-    let title = String::from_utf16_lossy(&buf[..copied as usize]).to_lowercase();
-    if ctx.needles.iter().any(|n| title.contains(n)) {
-        ctx.found = Some(hwnd);
+    };
+    let lower = raw_title.to_lowercase();
+    let matched = ctx.needles.iter().any(|n| lower.contains(n))
+        || (lower.contains("edutools") && lower.contains("beamer"));
+    if matched {
+        ctx.found = Some((hwnd, raw_title));
         return BOOL(0);
     }
     BOOL(1)
 }
 
-fn is_window_fullscreen(hwnd: HWND) -> bool {
+unsafe extern "system" fn enum_regie_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let found = unsafe { &mut *(lparam.0 as *mut Option<HWND>) };
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+    let Some(raw_title) = get_window_title(hwnd) else {
+        return BOOL(1);
+    };
+    let lower = raw_title.to_lowercase();
+    if lower.contains("edutools") && !lower.contains("beamer") {
+        *found = Some(hwnd);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+fn get_window_title(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        if copied <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..copied as usize]))
+    }
+}
+
+pub fn has_window_caption(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) != 0
+}
+
+fn is_window_monitor_sized(hwnd: HWND) -> bool {
     unsafe {
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() {
@@ -341,36 +430,39 @@ fn is_window_fullscreen(hwnd: HWND) -> bool {
             return false;
         }
         let rc = info.rcMonitor;
-        (rect.left - rc.left).abs() <= 2
-            && (rect.top - rc.top).abs() <= 2
-            && (rect.right - rc.right).abs() <= 2
-            && (rect.bottom - rc.bottom).abs() <= 2
+        let win_w = rect.right - rect.left;
+        let win_h = rect.bottom - rect.top;
+        let scr_w = rc.right - rc.left;
+        let scr_h = rc.bottom - rc.top;
+        win_w >= (scr_w - 6) && win_h >= (scr_h - 6)
     }
 }
 
 unsafe fn send_f11() {
-    let inputs = [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_F11,
-                    ..Default::default()
-                },
+    let down = [INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_F11,
+                wScan: SCAN_F11,
+                ..Default::default()
             },
         },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_F11,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    ..Default::default()
-                },
+    }];
+    let up = [INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_F11,
+                wScan: SCAN_F11,
+                dwFlags: KEYEVENTF_KEYUP,
+                ..Default::default()
             },
         },
-    ];
+    }];
     unsafe {
-        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+        let _ = SendInput(&down, size_of::<INPUT>() as i32);
+        thread::sleep(Duration::from_millis(50));
+        let _ = SendInput(&up, size_of::<INPUT>() as i32);
     }
 }

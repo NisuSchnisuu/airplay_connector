@@ -1,0 +1,99 @@
+name: Release EduTools Windows-Assistent
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        shell: pwsh
+        run: |
+          cargo build --release
+          Get-Item target\release\airplay-connector.exe | Select-Object FullName, Length
+
+      - name: Download signed Parsec VDD driver installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path drivers\parsec-vdd | Out-Null
+          curl.exe -fSL --retry 3 -o drivers\parsec-vdd\parsec-vdd-0.45.0.0.exe "https://builds.parsec.app/vdd/parsec-vdd-0.45.0.0.exe"
+          $item = Get-Item drivers\parsec-vdd\parsec-vdd-0.45.0.0.exe
+          if ($item.Length -lt 200000) { throw "Downloaded Parsec VDD installer too small: $($item.Length)" }
+          Write-Host "Parsec VDD ready: $($item.Length) bytes"
+
+      - name: Compile Inno Setup graphical installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe'
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found" }
+
+          $tag = "${{ github.ref_name }}"
+          $ver = if ($tag -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { "2.0.0" }
+          Write-Host "Compiling EduToolsAssistent.iss with version $ver using $iscc"
+          & $iscc "/DMyAppVersion=$ver" "installer\EduToolsAssistent.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item installer\output\EduTools-Assistent-Setup.exe | Select-Object FullName, Length
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setupHash = (Get-FileHash -Algorithm SHA256 -Path installer\output\EduTools-Assistent-Setup.exe).Hash.ToLowerInvariant()
+          $exeHash   = (Get-FileHash -Algorithm SHA256 -Path target\release\airplay-connector.exe).Hash.ToLowerInvariant()
+          $lines = @(
+            "$setupHash  EduTools-Assistent-Setup.exe",
+            "$exeHash  airplay-connector.exe"
+          )
+          [System.IO.File]::WriteAllLines((Join-Path (Get-Location) 'installer\output\SHA256SUMS.txt'), $lines, [System.Text.UTF8Encoding]::new($false))
+          Get-Content installer\output\SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: EduTools Windows-Assistent ${{ github.ref_name }}
+          body: |
+            ## EduTools Windows-Assistent ${{ github.ref_name }}
+
+            Ein einziger Windows-Assistent für alle EduTools-Funktionen — **grafischer Installer ohne Terminal**, läuft unsichtbar im System-Tray:
+
+            - **Beamer-Steuerung:** Automatisches F11-Vollbild (mit `WS_CAPTION`-Prüfung), Taskleisten-Stealth, Aero-Peek- & Win+D-Schutz, System-Lautstärke (WASAPI), Freeze/Black-Overlay, Wachbleiben & Nicht-stören.
+            - **Kabellos verbinden (AirPlay 2):** Hardware-beschleunigtes Screen Mirroring inkl. virtuellem 2. Bildschirm (Parsec VDD) für echte Beamer-Bühne & PowerPoint-Referentenansicht.
+            - **PowerPoint & Dokumente:** Word-zu-Original-PDF, PowerPoint mit Referentenansicht und lokale Dateien öffnen.
+            - **1-Klick-Self-Update:** Zukünftige Updates laufen vollautomatisch und lautlos direkt aus EduTools (`POST /self-update`).
+
+            ### Installation
+            Einfach **`EduTools-Assistent-Setup.exe`** herunterladen und starten (kein Admin-Konto erforderlich; für den virtuellen 2. Bildschirm wird einmalig der signierte Parsec-VDD-Treiber angeboten).
+          files: |
+            installer/output/EduTools-Assistent-Setup.exe
+            target/release/airplay-connector.exe
+            installer/output/SHA256SUMS.txt

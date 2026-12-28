@@ -3,8 +3,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Query, State};
-use axum::http::{HeaderValue, Method, Request, StatusCode, header};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -16,12 +17,17 @@ use rustplay_tx::{MirrorOptions, Session, StreamHandle};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, oneshot};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ModulesConfig};
 use crate::fullscreen::{self, FullscreenOutcome};
+use crate::office::{self, OfficeStatus};
+use crate::regie::{self, RegieSnapshot};
+use crate::updater;
 use crate::vdd::{self, DisplayRect, VddDriverStatus, VddSession};
 
 pub const DEFAULT_PORT: u16 = 47823;
+pub const APP_NAME: &str = "edutools-assistant";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
 const UI_HTML: &str = include_str!("ui/index.html");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,8 +52,20 @@ pub struct DeviceDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CapabilitiesDto {
+    pub airplay: bool,
+    pub virtual_display: bool,
+    pub beamer_regie: bool,
+    pub system_audio: bool,
+    pub office_helper: bool,
+    pub self_update: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StatusResponse {
     pub ok: bool,
+    pub app: &'static str,
     pub version: &'static str,
     pub state: String,
     pub mode: String,
@@ -56,6 +74,10 @@ pub struct StatusResponse {
     pub virtual_display_rect: Option<DisplayRect>,
     pub active_device: Option<ActiveDeviceDto>,
     pub error: Option<String>,
+    pub capabilities: CapabilitiesDto,
+    pub modules: ModulesConfig,
+    pub regie: RegieSnapshot,
+    pub office: OfficeStatus,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,6 +144,36 @@ pub struct FullscreenRequest {
     pub title: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModulesUpdateRequest {
+    pub beamer_regie: Option<bool>,
+    pub airplay: Option<bool>,
+    pub office_helper: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct EnabledRequest {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AudioSetRequest {
+    pub volume: Option<u32>,
+    pub muted: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct OverlayRequest {
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SelfUpdateRequest {
+    pub url: Option<String>,
+}
+
 struct ActiveStream {
     session: Session,
     stream: StreamHandle,
@@ -177,8 +229,12 @@ impl RuntimeState {
             .as_ref()
             .and_then(|a| a._vdd.as_ref().map(|v| v.rect));
         let vdd_active = vdd_rect.is_some();
+        let modules = self.config.modules.clone();
+        let regie_snap = regie::snapshot();
+        let office_snap = office::detect_office();
         StatusResponse {
             ok: true,
+            app: APP_NAME,
             version: APP_VERSION,
             state: self.state.clone(),
             mode: self.mode.clone(),
@@ -187,6 +243,17 @@ impl RuntimeState {
             virtual_display_rect: vdd_rect,
             active_device: self.active_device.clone(),
             error: self.error.clone(),
+            capabilities: CapabilitiesDto {
+                airplay: modules.airplay,
+                virtual_display: modules.airplay && vdd_supported,
+                beamer_regie: modules.beamer_regie,
+                system_audio: modules.beamer_regie && regie_snap.volume.is_some(),
+                office_helper: modules.office_helper,
+                self_update: true,
+            },
+            modules,
+            regie: regie_snap,
+            office: office_snap,
         }
     }
 }
@@ -248,13 +315,27 @@ pub async fn run_server(port: u16, state: Arc<AppState>) -> Result<(), Error> {
         .route("/", get(get_ui))
         .route("/health", get(get_status))
         .route("/status", get(get_status))
+        .route("/modules", post(post_modules))
+        .route("/self-update", post(post_self_update))
         .route("/devices", get(get_devices))
         .route("/connect", post(post_connect))
         .route("/pair-pin", post(post_pair_pin))
         .route("/disconnect", post(post_disconnect))
         .route("/fullscreen-beamer", post(post_fullscreen_beamer))
+        .route("/stealth-beamer", post(post_stealth_beamer))
+        .route("/display-extend", post(post_display_extend))
+        .route("/keep-awake", post(post_keep_awake))
+        .route("/focus-regie", post(post_focus_regie))
+        .route("/do-not-disturb", post(post_do_not_disturb))
+        .route("/audio", get(get_audio).post(post_audio))
+        .route("/beamer-overlay", post(post_beamer_overlay))
+        .route("/word-to-pdf", post(post_word_to_pdf))
+        .route("/launch", post(post_launch))
+        .route("/create", post(post_create))
+        .route("/open-file", post(post_open_file))
         .route("/shutdown", post(post_shutdown))
         .route("/rooms", post(post_rooms))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .layer(middleware::from_fn(cors_pna_middleware))
         .with_state(Arc::clone(&state));
 
@@ -291,7 +372,9 @@ async fn cors_pna_middleware(req: Request<axum::body::Body>, next: Next) -> Resp
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type"),
+        HeaderValue::from_static(
+            "Content-Type, X-Filename-B64, X-Deck-Id, X-Mode, X-Presenter-View, X-Use-Local",
+        ),
     );
     headers.insert(
         header::HeaderName::from_static("access-control-allow-private-network"),
@@ -682,19 +765,295 @@ async fn post_fullscreen_beamer(
     .unwrap_or(FullscreenOutcome::NotFound);
 
     match outcome {
-        FullscreenOutcome::AlreadyFullscreen => Json(serde_json::json!({
+        FullscreenOutcome::AlreadyFullscreen { matched_title } => Json(serde_json::json!({
             "ok": true,
             "alreadyFullscreen": true,
-            "stealthApplied": true
+            "stealthApplied": true,
+            "matchedTitle": matched_title,
+            "version": APP_VERSION,
+            "reason": "Fenster war bereits randlos im Vollbild"
         })),
-        FullscreenOutcome::Triggered => Json(serde_json::json!({
-            "ok": true,
-            "fullscreenTriggered": true,
-            "stealthApplied": true
+        FullscreenOutcome::Triggered {
+            matched_title,
+            verified,
+        } => Json(serde_json::json!({
+            "ok": verified,
+            "alreadyFullscreen": false,
+            "fullscreenTriggered": verified,
+            "stealthApplied": true,
+            "matchedTitle": matched_title,
+            "version": APP_VERSION,
+            "reason": if verified { "Vollbild aktiv" } else { "F11 gesendet, Titelleiste noch sichtbar" }
         })),
         FullscreenOutcome::NotFound => Json(serde_json::json!({
             "ok": false,
+            "version": APP_VERSION,
             "reason": "Beamer-Fenster nicht gefunden"
+        })),
+    }
+}
+
+async fn post_modules(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ModulesUpdateRequest>,
+) -> Json<serde_json::Value> {
+    let mut guard = state.inner.lock().await;
+    if let Some(v) = req.beamer_regie {
+        guard.config.modules.beamer_regie = v;
+    }
+    if let Some(v) = req.airplay {
+        guard.config.modules.airplay = v;
+    }
+    if let Some(v) = req.office_helper {
+        guard.config.modules.office_helper = v;
+    }
+    guard.config.save();
+    Json(serde_json::json!({
+        "ok": true,
+        "modules": guard.config.modules
+    }))
+}
+
+async fn post_self_update(
+    State(state): State<Arc<AppState>>,
+    req: Option<Json<SelfUpdateRequest>>,
+) -> Json<serde_json::Value> {
+    let custom_url = req.and_then(|Json(r)| r.url);
+    let res = tokio::task::spawn_blocking(move || {
+        updater::download_and_launch_update(custom_url.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Update-Task abgebrochen: {e}")));
+
+    match res {
+        Ok(()) => {
+            let state_clone = Arc::clone(&state);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = state_clone.disconnect_active().await;
+                regie::shutdown_cleanup();
+                state_clone.trigger_shutdown();
+            });
+            Json(serde_json::json!({
+                "ok": true,
+                "updating": true
+            }))
+        }
+        Err(reason) => Json(serde_json::json!({
+            "ok": false,
+            "updating": false,
+            "reason": reason
+        })),
+    }
+}
+
+async fn post_stealth_beamer(
+    req: Option<Json<FullscreenRequest>>,
+) -> Json<serde_json::Value> {
+    let title = req.and_then(|Json(r)| r.title);
+    let ok = tokio::task::spawn_blocking(move || {
+        fullscreen::trigger_beamer_stealth(title.as_deref())
+    })
+    .await
+    .unwrap_or(false);
+    if ok {
+        Json(serde_json::json!({ "ok": true }))
+    } else {
+        Json(serde_json::json!({ "ok": false, "reason": "Beamer-Fenster nicht gefunden" }))
+    }
+}
+
+async fn post_display_extend() -> Json<serde_json::Value> {
+    let res = tokio::task::spawn_blocking(regie::display_extend)
+        .await
+        .unwrap_or_else(|e| Err(format!("Task-Fehler: {e}")));
+    match res {
+        Ok(already) => Json(serde_json::json!({ "ok": true, "alreadyExtended": already })),
+        Err(reason) => Json(serde_json::json!({ "ok": false, "reason": reason })),
+    }
+}
+
+async fn post_keep_awake(Json(req): Json<EnabledRequest>) -> Json<serde_json::Value> {
+    let enabled = req.enabled;
+    let _ = tokio::task::spawn_blocking(move || regie::set_keep_awake(enabled)).await;
+    Json(serde_json::json!({ "ok": true, "enabled": enabled }))
+}
+
+async fn post_focus_regie() -> Json<serde_json::Value> {
+    let ok = tokio::task::spawn_blocking(fullscreen::focus_regie_window)
+        .await
+        .unwrap_or(false);
+    if ok {
+        Json(serde_json::json!({ "ok": true }))
+    } else {
+        Json(serde_json::json!({ "ok": false, "reason": "EduTools-Fenster nicht gefunden" }))
+    }
+}
+
+async fn post_do_not_disturb(Json(req): Json<EnabledRequest>) -> Json<serde_json::Value> {
+    let enabled = req.enabled;
+    let res = tokio::task::spawn_blocking(move || regie::set_do_not_disturb(enabled))
+        .await
+        .unwrap_or_else(|e| Err(format!("Task-Fehler: {e}")));
+    match res {
+        Ok(state) => Json(serde_json::json!({ "ok": true, "enabled": state })),
+        Err(reason) => Json(serde_json::json!({ "ok": false, "reason": reason })),
+    }
+}
+
+async fn get_audio() -> Json<serde_json::Value> {
+    let res = tokio::task::spawn_blocking(regie::get_system_audio)
+        .await
+        .unwrap_or_else(|e| Err(format!("Task-Fehler: {e}")));
+    match res {
+        Ok(a) => Json(serde_json::json!({ "ok": true, "volume": a.volume, "muted": a.muted })),
+        Err(reason) => Json(serde_json::json!({ "ok": false, "reason": reason })),
+    }
+}
+
+async fn post_audio(Json(req): Json<AudioSetRequest>) -> Json<serde_json::Value> {
+    let res = tokio::task::spawn_blocking(move || regie::set_system_audio(req.volume, req.muted))
+        .await
+        .unwrap_or_else(|e| Err(format!("Task-Fehler: {e}")));
+    match res {
+        Ok(a) => Json(serde_json::json!({ "ok": true, "volume": a.volume, "muted": a.muted })),
+        Err(reason) => Json(serde_json::json!({ "ok": false, "reason": reason })),
+    }
+}
+
+async fn post_beamer_overlay(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<OverlayRequest>,
+) -> Json<serde_json::Value> {
+    let preferred_rect = {
+        let guard = state.inner.lock().await;
+        guard
+            .active
+            .as_ref()
+            .and_then(|a| a._vdd.as_ref().map(|v| v.rect))
+    };
+    let mode = req.mode.unwrap_or_else(|| String::from("off"));
+    let res = tokio::task::spawn_blocking(move || regie::set_beamer_overlay(&mode, preferred_rect))
+        .await
+        .unwrap_or_else(|e| Err(format!("Task-Fehler: {e}")));
+    match res {
+        Ok(active_mode) => {
+            let _ = tokio::task::spawn_blocking(fullscreen::focus_regie_window).await;
+            Json(serde_json::json!({ "ok": true, "mode": active_mode }))
+        }
+        Err(reason) => Json(serde_json::json!({ "ok": false, "mode": "off", "reason": reason })),
+    }
+}
+
+fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+async fn post_word_to_pdf(headers: HeaderMap, body: Bytes) -> Response {
+    let filename = office::decode_filename_b64(
+        header_str(&headers, "x-filename-b64").as_deref(),
+        "dokument.docx",
+    );
+    let data = body.to_vec();
+    let res = tokio::task::spawn_blocking(move || office::word_to_pdf(&filename, &data))
+        .await
+        .unwrap_or_else(|e| Err(format!("Konvertierungs-Task abgebrochen: {e}")));
+
+    match res {
+        Ok(pdf_bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"))],
+            pdf_bytes,
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_launch(headers: HeaderMap, body: Bytes) -> Json<serde_json::Value> {
+    let filename = office::decode_filename_b64(
+        header_str(&headers, "x-filename-b64").as_deref(),
+        "praesentation.pptx",
+    );
+    let deck_id = header_str(&headers, "x-deck-id").unwrap_or_else(|| String::from("deck"));
+    let mode = header_str(&headers, "x-mode").unwrap_or_else(|| String::from("present"));
+    let presenter_view = header_str(&headers, "x-presenter-view").as_deref() != Some("0");
+    let use_local = header_str(&headers, "x-use-local").as_deref() == Some("1");
+    let data = body.to_vec();
+    let mode_clone = mode.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        office::launch_ppt(&deck_id, &filename, &data, &mode_clone, presenter_view, use_local)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("PowerPoint-Task abgebrochen: {e}")));
+
+    match res {
+        Ok(file_path) => Json(serde_json::json!({
+            "ok": true,
+            "filePath": file_path,
+            "mode": mode
+        })),
+        Err(error) => Json(serde_json::json!({
+            "ok": false,
+            "error": error
+        })),
+    }
+}
+
+async fn post_create(headers: HeaderMap) -> Json<serde_json::Value> {
+    let filename = office::decode_filename_b64(
+        header_str(&headers, "x-filename-b64").as_deref(),
+        "Neue_Praesentation.pptx",
+    );
+    let deck_id = header_str(&headers, "x-deck-id").unwrap_or_else(|| String::from("deck"));
+
+    let res = tokio::task::spawn_blocking(move || office::create_ppt(&deck_id, &filename))
+        .await
+        .unwrap_or_else(|e| Err(format!("PowerPoint-Task abgebrochen: {e}")));
+
+    match res {
+        Ok(file_path) => Json(serde_json::json!({
+            "ok": true,
+            "filePath": file_path
+        })),
+        Err(error) => Json(serde_json::json!({
+            "ok": false,
+            "error": error
+        })),
+    }
+}
+
+async fn post_open_file(headers: HeaderMap, body: Bytes) -> Json<serde_json::Value> {
+    let filename = office::decode_filename_b64(
+        header_str(&headers, "x-filename-b64").as_deref(),
+        "datei",
+    );
+    let deck_id = header_str(&headers, "x-deck-id").unwrap_or_else(|| String::from("file"));
+    let use_local = header_str(&headers, "x-use-local").as_deref() == Some("1");
+    let data = body.to_vec();
+
+    let res = tokio::task::spawn_blocking(move || {
+        office::open_file(&deck_id, &filename, &data, use_local)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Datei-Task abgebrochen: {e}")));
+
+    match res {
+        Ok(file_path) => Json(serde_json::json!({
+            "ok": true,
+            "filePath": file_path
+        })),
+        Err(error) => Json(serde_json::json!({
+            "ok": false,
+            "error": error
         })),
     }
 }
@@ -703,6 +1062,7 @@ async fn post_shutdown(State(state): State<Arc<AppState>>) -> Json<serde_json::V
     let state_clone = Arc::clone(&state);
     tokio::spawn(async move {
         let _ = state_clone.disconnect_active().await;
+        regie::shutdown_cleanup();
         tokio::time::sleep(Duration::from_millis(80)).await;
         state_clone.trigger_shutdown();
     });
